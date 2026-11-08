@@ -1,0 +1,8 @@
+# Runtime-discovered indirect target in the game's startup path.
+[functions]
+0x001FC738 = ""
+
+# Verified from presentation-parameter use, render-target reinitialization and
+# its final six-argument Clear call. The scanner has no Reset signature.
+[symbols]
+D3DDevice_Reset = 0x002AF020

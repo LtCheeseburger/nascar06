@@ -1,0 +1,871 @@
+diff --git a/harness/compat/windows.h b/harness/compat/windows.h
+index fa2a91d..4c0551a 100644
+--- a/harness/compat/windows.h
++++ b/harness/compat/windows.h
+@@ -1,6 +1,8 @@
+ #pragma once
+ // harness only: the Win32 names portable runtime and game files touch
+ #include <cstdint>
++#include <cstdio>
++#include <cwchar>
+ 
+ typedef long HRESULT;
+ typedef void* HANDLE;
+@@ -11,6 +13,11 @@ typedef const wchar_t* PCWSTR;
+ typedef unsigned int UINT;
+ typedef int BOOL;
+ #define WINAPI
++enum { MB_ICONERROR = 0x10, MB_TOPMOST = 0x40000 };
++inline int MessageBoxW(HWND, const wchar_t* text, const wchar_t* title, unsigned int) {
++    std::fwprintf(stderr, L"%ls: %ls\n", title, text);
++    return 0;
++}
+ #ifndef TRUE
+ #define TRUE 1
+ #endif
+diff --git a/harness/null_backend.cpp b/harness/null_backend.cpp
+index 64234bf..2246ee7 100644
+--- a/harness/null_backend.cpp
++++ b/harness/null_backend.cpp
+@@ -15,6 +15,9 @@
+ #include "kernel/kernel.h"
+ #include "kernel/memory.h"
+ #include "reference_renderer.h"
++#ifdef NASCAR_MAC_WINDOW
++#include "mac/frontend.h"
++#endif
+ 
+ namespace gpu {
+ 
+@@ -23,30 +26,49 @@ namespace {
+ class NullBackend final : public Backend {
+ public:
+     bool Init(uint32_t w, uint32_t h) override {
++#ifdef NASCAR_MAC_WINDOW
++        drawing_ = true;
++        reference::BeginFrame();
++#endif
+         LOGI("renderer: headless %ux%u", w, h);
+         std::filesystem::create_directories(app::ExeDir() / "cap");
+         return true;
+     }
+     void Clear(const State& s, uint32_t n, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) override {
++        if (list_) std::fprintf(list_, "CLEAR flags %X color %08X z %g rt %08X zs %08X\n", flags, color, z, s.rt.data, s.zs.data);
+         if (drawing_) reference::Clear(s, n, rects, flags, color, z, stencil);
+     }
+     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
+         draws_++;
+-        if (drawing_) reference::Draw(s, prim, start, count, indices);
++        if (drawing_) {
++            reference::SetDiagnostics(list_);
++            reference::Draw(s, prim, start, count, indices);
++            reference::SetDiagnostics(nullptr);
++        }
+         if (list_) List(s, prim, start, count);
+     }
+     void Copy(const Surface& src, const Surface& dst, uint32_t n, uint32_t rects, uint32_t points) override {
++        if (list_) std::fprintf(list_, "COPY %08X -> %08X rects %u\n", src.data, dst.data, n);
+         if (drawing_) reference::Copy(src, dst, n, rects, points);
+         else CopySurfaceMemory(src, dst, n, rects, points);
+     }
+     void Present(const Surface& front) override {
++#ifdef NASCAR_MAC_WINDOW
++        mac::Present(front);
++#endif
+         if (list_) {
+             std::fclose(list_);
+             list_ = nullptr;
+         }
+         if (draws_ == last_draws_) empty_++;
+         last_draws_ = draws_;
+-        if (drawing_ && !snap_) reference::WriteTga(front, File("cap/ref_%05llu.tga", frames_).c_str());
++#ifdef NASCAR_MAC_WINDOW
++        const long capture_every = harness::Env("REF");
++        if (drawing_ && !snap_ && capture_every > 0 && frames_ % capture_every == 0)
++#else
++        if (drawing_ && !snap_)
++#endif
++            reference::WriteTga(front, File("cap/ref_%05llu.tga", frames_).c_str());
+         // snap asks for the next two frames drawn
+         std::string snap = (app::ExeDir() / "snap").string();
+         if (snap_ == 2) {
+@@ -62,10 +84,18 @@ public:
+         }
+         static const long every = harness::Env("REF"), cap = harness::Env("CAP");
+         drawing_ = snap_ || (every && (frames_ + 1) % every == 0);
++#ifdef NASCAR_MAC_WINDOW
++        drawing_ = true;
++#endif
+         if (drawing_) reference::BeginFrame();
+         harness::g_frames = frames_ + 1;
+         if (++frames_ % 60 == 0) LOGI("renderer: frame %llu, %llu draws, %llu empty frames", frames_, draws_, empty_);
+         if (cap && frames_ % cap == 0) list_ = std::fopen(File("cap/draws_%05llu.txt", frames_).c_str(), "w");
++        const auto dump = app::ExeDir() / "dump";
++        if (!list_ && std::filesystem::exists(dump)) {
++            list_ = std::fopen(File("cap/draws_%05llu.txt", frames_).c_str(), "w");
++            std::filesystem::remove(dump);
++        }
+     }
+     void Sync(uint32_t, uint32_t) override {}
+     void SyncLate(uint32_t) override {}
+@@ -103,6 +133,9 @@ private:
+         matrix("\n  proj", 3);
+         std::fprintf(f, "\n");
+         if (s.vs) {
++            std::fprintf(f, "  indices header %08X data %08X base %u\n", s.index_buffer, s.index_data, s.base_vertex);
++            for (int c : {0, 1, 2, 3, 4, 58, 59, 96, 97, 98, 99})
++                std::fprintf(f, "  c%d %g %g %g %g\n", c, s.vsc[c][0], s.vsc[c][1], s.vsc[c][2], s.vsc[c][3]);
+             std::fprintf(f, "  decl");
+             for (int r = 0; r < 16; r++) {
+                 const auto& in = s.vs->inputs[size_t(r)];
+diff --git a/harness/reference_renderer.cpp b/harness/reference_renderer.cpp
+index 6ba2932..e51c81d 100644
+--- a/harness/reference_renderer.cpp
++++ b/harness/reference_renderer.cpp
+@@ -3,9 +3,13 @@
+ // PROBES="x,y x,y": log each colour written at those pixels of linear PROBE_WIDTH (640) wide targets, the first
+ // probe with its triangle's vertices; TRACE="x,y": log the combiner registers of fragments there.
+ #include "reference_renderer.h"
++#ifdef NASCAR_MAC_WINDOW
++#include "mac/metal_renderer.h"
++#endif
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -23,6 +27,9 @@
+ 
+ namespace reference {
+ 
++static FILE* g_diagnostics = nullptr;
++void SetDiagnostics(FILE* output) { g_diagnostics = output; }
++
+ using namespace gpu;
+ 
+ namespace {
+@@ -142,12 +149,14 @@ Plane OpenPlane(const Surface& s) {
+ // textures, level 0 decoded to floats
+ 
+ struct Image {
++    uint64_t gpu_hash = 0, source_hash = 0, seen_frame = 0;
+     uint32_t w = 1, h = 1, faces = 1;
+     bool depth16 = false;
+     std::vector<Vec> texels[6];
+     uint32_t lo = 0, hi = 0;  // guest bytes it was read from
+ };
+ std::map<uint64_t, std::shared_ptr<Image>> g_images;
++uint64_t g_image_frame = 1;
+ 
+ // DXT1/3/5 blocks
+ void DecodeBlocks(const TextureDesc& d, Host host, const std::vector<uint8_t>& in, std::vector<Vec>& out) {
+@@ -198,12 +207,39 @@ void DecodeBlocks(const TextureDesc& d, Host host, const std::vector<uint8_t>& i
+         }
+ }
+ 
+-std::shared_ptr<Image> FindImage(uint32_t header) {
++std::shared_ptr<Image> FindImage(uint32_t header, uint32_t palette_header) {
+     TextureDesc d;
+     if (!header || !Describe(header, d)) return nullptr;
+     uint64_t key = uint64_t(d.data) << 32 ^ uint64_t(d.format) << 24 ^ uint64_t(d.width) << 12 ^ d.height ^ (d.cube ? 1ull << 63 : 0);
+-    if (auto it = g_images.find(key); it != g_images.end()) return it->second;
++    uint32_t colours[256] = {};
++    const uint32_t* palette = nullptr;
++    if (d.format == 0x0B && palette_header) {
++        const uint32_t common = kernel::R32(palette_header);
++        const uint32_t data = mem::VirtualFromPhysical(kernel::R32(palette_header + 4));
++        const size_t bytes = (256u >> (common >> 30)) * sizeof(uint32_t);
++        std::memcpy(colours, kernel::HostPtr(data), bytes);
++        palette = colours;
++        // P8 data can be reused with different, animated palettes.
++        uint64_t hash = 14695981039346656037ull;
++        for (auto c : colours) { hash ^= c; hash *= 1099511628211ull; }
++        key ^= hash;
++    }
++    const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
++    const uint32_t source_bytes = d.cube ? FaceSize(d) * 6 : TotalSize(d);
++    uint64_t source_hash = 0;
++    if (auto it = g_images.find(key); it != g_images.end()) {
++        auto& img = it->second;
++        if (img->seen_frame == g_image_frame) return img;
++        source_hash = Hash(guest, source_bytes);
++        if (source_hash == img->source_hash) {
++            img->seen_frame = g_image_frame;
++            return img;
++        }
++        g_images.erase(it);
++    }
+     auto img = std::make_shared<Image>();
++    img->seen_frame = g_image_frame;
++    img->source_hash = source_hash ? source_hash : Hash(guest, source_bytes);
+     const FormatInfo& fi = Format(d.format);
+     img->w = d.width;
+     img->h = d.height;
+@@ -211,11 +247,10 @@ std::shared_ptr<Image> FindImage(uint32_t header) {
+     img->depth16 = Depth16Format(d.format);
+     img->lo = d.data;
+     img->hi = d.data + (d.cube ? FaceSize(d) * 6 : TotalSize(d));
+-    const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+     for (uint32_t f = 0; f < img->faces; f++) {
+         std::vector<uint8_t> raw;
+         uint32_t pitch;
+-        DecodeLevel(d, 0, f, guest, nullptr, raw, pitch);
++        DecodeLevel(d, 0, f, guest, palette, raw, pitch);
+         std::vector<Vec>& out = img->texels[f];
+         if (fi.compressed) {
+             DecodeBlocks(d, fi.host, raw, out);
+@@ -441,8 +476,13 @@ struct VertexProgram {
+                 uint32_t r = k.f(3, 20, 4), omask = k.f(3, 12, 4);
+                 bool use_ilu = k.f(3, 2, 1) == 1;
+                 // the output register is written before the temporaries
+-                if (omask && k.f(3, 11, 1) && ((use_ilu && ilu) || (!use_ilu && mac && mac != 13)))
+-                    Masked(out[k.f(3, 3, 8) & 0xF], use_ilu ? ir : mr, omask);
++                if (omask && k.f(3, 11, 1) && ((use_ilu && ilu) || (!use_ilu && mac && mac != 13))) {
++                    uint32_t dest = k.f(3, 3, 8) & 0xF;
++                    // Fog is a scalar output: the hardware output mask selects
++                    // how many low lanes are written, not their destinations.
++                    uint32_t mask = dest == 5 ? (0xF << (4 - std::popcount(omask))) & 0xF : omask;
++                    Masked(out[dest], use_ilu ? ir : mr, mask);
++                }
+                 if (ilu) {
+                     uint32_t dst = mac ? 1 : r;
+                     if (dst <= 12) Masked(Reg(dst), ir, k.f(3, 16, 4));
+@@ -557,7 +597,7 @@ struct Combiners {
+         const Vec& q = f.tc[i];
+         auto dot = [&] { dp[i] = Dot3(q, DotInput(map, t[src])); };
+         switch (mode) {
+-            case 0: t[i] = V(0, 0, 0, 1); break;
++            case 0: t[i] = Vec{}; break;
+             case 1:
+             case 2: {
+                 float w = q[3] == 0 ? 1 : q[3], u = q[0] / w, v = q[1] / w;
+@@ -988,11 +1028,22 @@ struct Screen {
+ }  // namespace
+ 
+ void BeginFrame() {
+-    g_images.clear();
++    ++g_image_frame;
++    // Retain decoded static textures, but check guest bytes once on first use
++    // each frame so CPU writes and recycled allocations cannot go stale.
++    if (g_images.size() > 1024) {
++        for (auto it = g_images.begin(); it != g_images.end();) {
++            if (it->second->seen_frame + 2 < g_image_frame) it = g_images.erase(it);
++            else ++it;
++        }
++    }
+     g_draws = 0;
+ }
+ 
+ void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) {
++#ifdef NASCAR_MAC_WINDOW
++    macgpu::Clear(s, flags, color, z, stencil);
++#endif
+     Plane rt = OpenPlane(s.rt), zs = OpenPlane(s.zs);
+     // the given rects, else the viewport
+     auto each = [&](const Plane& p, auto&& fn) {
+@@ -1059,9 +1110,13 @@ void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects
+ }
+ 
+ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
++    uint64_t covered = 0, alpha_rejected = 0, depth_rejected = 0, written = 0;
+     uint32_t draw = g_draws++;
+     Assembled as;
+-    if (!Assemble(s, prim, start, count, indices, as) || as.topology != Topology::Triangles) return;
++    if (!Assemble(s, prim, start, count, indices, as) || as.topology != Topology::Triangles) {
++        if (g_diagnostics) std::fprintf(g_diagnostics, "  assembly rejected prim %u count %u\n", prim, count);
++        return;
++    }
+     Plane rt = OpenPlane(s.rt);
+     Plane zs = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? OpenPlane(s.zs) : Plane{};
+     if (!rt.ok && !zs.ok) return;
+@@ -1079,7 +1134,7 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
+         if (Format(d.format).depth) ti.shadow = d.format == 0x2C || d.format == 0x30 ? 2 : 1;
+         Unit& u = mat.unit[i];
+         const auto& ts = s.tss[size_t(i)];
+-        u.img = FindImage(s.textures[size_t(i)]);
++        u.img = FindImage(s.textures[size_t(i)], s.palettes[size_t(i)]);
+         u.address_u = ts[kTssAddressU];
+         u.address_v = ts[kTssAddressV];
+         u.mag = ti.shadow ? 1 : ts[kTssMagFilter];
+@@ -1101,8 +1156,12 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
+     for (int r = 0; r < 16; r++) slot[r] = (as.regs >> r) & 1 ? regs++ : -1;
+     auto input = [&](uint32_t v, int r) { return &as.vertices[(size_t(v) * regs + slot[r]) * 4]; };
+     uint32_t gw = rt.ok ? rt.w : zs.w, gh = rt.ok ? rt.h : zs.h;
++    bool gpu_program = false;
++#ifdef NASCAR_MAC_WINDOW
++    gpu_program = program && macgpu::Program(s, as.regs);
++#endif
+     std::vector<Shaded> verts(as.vertex_count);
+-    for (uint32_t vi = 0; vi < as.vertex_count; vi++) {
++    for (uint32_t vi = 0; vi < as.vertex_count && !gpu_program; vi++) {
+         VertexProgram vp{s};
+         for (int r = 0; r < 16; r++) {
+             if (slot[r] >= 0) {
+@@ -1154,6 +1213,80 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
+             for (int j = 0; j < 4; j++) o.attr[a][j] = Sat(o.attr[a][j]);
+         if (!s.rs[kRsSpecularEnable]) o.attr[kD1] = o.attr[kB1] = V(0, 0, 0, 1);
+     }
++#ifdef NASCAR_MAC_WINDOW
++    if (macgpu::Enabled()) {
++        std::vector<macgpu::Vertex> mv(verts.size());
++        for (size_t i = 0; i < verts.size(); ++i) {
++            std::memcpy(mv[i].pos, &verts[i].pos[0], 16);
++            std::memcpy(mv[i].attr, verts[i].attr, sizeof(mv[i].attr));
++        }
++        DrawConstants dc{};
++        dc.surf[0] = float(gw); dc.surf[1] = float(gh); dc.surf[2] = 1 / s.zscale;
++        auto fog = Unpack(s.rs[kRsFogColor]);
++        std::memcpy(dc.fog_color, &fog[0], 16);
++        dc.misc[0] = float(simple(kMAlphaRef) & 255);
++        dc.misc[1] = simple(kMAlphaTestEnable) ? float(simple(kMAlphaFunc) & 7) : 7;
++        dc.misc[2] = float(s.rs[kRsShadowFunc] & 7);
++        dc.misc[3] = s.rs[kRsSpecularEnable] ? 1 : 0;
++        if (s.rs[kRsFogEnable]) {
++            dc.fog[0] = AsFloat(s.rs[kRsFogStart]); dc.fog[1] = AsFloat(s.rs[kRsFogEnd]);
++            dc.fog[2] = AsFloat(s.rs[kRsFogDensity]); dc.fog[3] = float(s.rs[kRsFogTableMode]);
++            if (program && !s.rs[kRsFogTableMode]) {dc.fog[0] = 1;dc.fog[1] = 0;dc.fog[2] = 0;dc.fog[3] = 3;}
++        }
++        std::memcpy(dc.pc, mat.pc, sizeof(dc.pc));
++        std::memcpy(dc.tfactor, &mat.tfactor[0], 16);
++        macgpu::Texture mt[4];
++        for (int i = 0; i < 4; ++i) {
++            const auto& u = mat.unit[i]; auto& t = mt[i];
++            t.address_u = u.address_u; t.address_v = u.address_v;
++            t.mag = u.mag; t.min = u.min;
++            if (u.img) {
++                t.width = u.img->w; t.height = u.img->h; t.faces = u.img->faces;
++                t.guest_data = u.img->lo;
++                if (!u.img->gpu_hash) {
++                    uint32_t dimensions[] = {t.width, t.height, t.faces};
++                    uint64_t h = Hash(dimensions, sizeof(dimensions));
++                    for (uint32_t f = 0; f < t.faces; ++f)
++                        h = Hash(u.img->texels[f].data(), u.img->texels[f].size() * 16, h);
++                    u.img->gpu_hash = h;
++                }
++                t.hash = u.img->gpu_hash;
++                for (uint32_t f = 0; f < t.faces; ++f) {
++                    const auto& texels = u.img->texels[f];
++                    t.rgba[f] = texels.empty() ? nullptr : reinterpret_cast<const float*>(texels.data());
++                }
++            }
++            dc.texsize[i][0] = float(t.width); dc.texsize[i][1] = float(t.height);
++            const auto& ts = s.tss[i];
++            dc.bump[i][0] = AsFloat(ts[kTssBumpEnvMat00]); dc.bump[i][1] = AsFloat(ts[kTssBumpEnvMat01]);
++            dc.bump[i][2] = AsFloat(ts[kTssBumpEnvMat10]); dc.bump[i][3] = AsFloat(ts[kTssBumpEnvMat11]);
++            dc.bumpl[i][0] = AsFloat(ts[kTssBumpEnvLScale]); dc.bumpl[i][1] = AsFloat(ts[kTssBumpEnvLOffset]);
++        }
++        if (g_diagnostics) {
++            std::fprintf(g_diagnostics, "  Metal pixel key %llu ps %08X fog enable %u mode %u palettes %08X %08X %08X %08X\n",
++                Hash(&mat.key, sizeof(mat.key)), s.ps ? s.ps->handle : 0, s.rs[kRsFogEnable], s.rs[kRsFogTableMode],
++                s.palettes[0], s.palettes[1], s.palettes[2], s.palettes[3]);
++            for (int i = 0; i < 4; ++i) if (mt[i].rgba[0])
++                std::fprintf(g_diagnostics, "  texture %d first rgba %g %g %g %g hash %llu\n", i,
++                    mt[i].rgba[0][0], mt[i].rgba[0][1], mt[i].rgba[0][2], mt[i].rgba[0][3], mt[i].hash);
++        }
++        if (macgpu::Draw(s, mv, as.indices, mat.key, dc, mt, gw, gh, gpu_program ? &as : nullptr)) return;
++    }
++#endif
++    if (g_diagnostics) {
++        uint32_t dz = 0, stencil = 0;
++        if (zs.ok) zs.LoadDepth(zs.w / 2, zs.h / 2, dz, stencil);
++        std::fprintf(g_diagnostics, "  depth surface %08X center %u stencil %u\n", zs.data, dz, stencil);
++        std::fprintf(g_diagnostics, "  assembled %u vertices %zu indices viewport %u %u %u %u zfunc %X zwrite %u cull %X\n",
++            as.vertex_count, as.indices.size(), s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h,
++            simple(kMZFunc), simple(kMZWriteEnable), s.rs[kRsCullMode]);
++        for (size_t i = 0; i < std::min<size_t>(3, verts.size()); ++i) {
++            const auto& p = verts[i].pos;
++            const auto& c = verts[i].attr[kD0];
++            std::fprintf(g_diagnostics, "  shaded v%zu xyzw %g %g %g %g color %g %g %g %g\n",
++                i, p[0], p[1], p[2], p[3], c[0], c[1], c[2], c[3]);
++        }
++    }
+ 
+     // raster and output state
+     bool blend = simple(kMBlendEnable) != 0;
+@@ -1172,16 +1305,25 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
+     bool flat = simple(kMShadeMode) == 0x1D00, two_sided = s.rs[kRsTwoSidedLighting] != 0;  // 0x1D00 GL_FLAT
+     Vec blend_color = Unpack(simple(kMBlendColor));
+     int left = int(s.viewport.x), top = int(s.viewport.y), right = left + int(s.viewport.w), bottom = top + int(s.viewport.h);
+-    if (s.scissor_count) {
+-        left = std::max(left, int(s.scissors[0]));
+-        top = std::max(top, int(s.scissors[1]));
+-        right = std::min(right, int(s.scissors[2]));
+-        bottom = std::min(bottom, int(s.scissors[3]));
++    if (s.scissor_count && !s.scissor_exclusive) {
++        int sl = int(s.scissors[0]), st = int(s.scissors[1]), sr = int(s.scissors[2]), sb = int(s.scissors[3]);
++        for (uint32_t i = 1; i < s.scissor_count; ++i) {
++            sl = std::min(sl, int(s.scissors[i * 4]));
++            st = std::min(st, int(s.scissors[i * 4 + 1]));
++            sr = std::max(sr, int(s.scissors[i * 4 + 2]));
++            sb = std::max(sb, int(s.scissors[i * 4 + 3]));
++        }
++        left = std::max(left, sl);
++        top = std::max(top, st);
++        right = std::min(right, sr);
++        bottom = std::min(bottom, sb);
+     }
+     left = std::max(left, 0);
+     top = std::max(top, 0);
+     right = std::min(right, int(gw));
+     bottom = std::min(bottom, int(gh));
++    if (g_diagnostics) std::fprintf(g_diagnostics, "  raster bounds %d %d %d %d scissors %u exclusive %u\n",
++        left, top, right, bottom, s.scissor_count, unsigned(s.scissor_exclusive));
+     const Probes& probes = Watch();
+     bool watched = probes.Watched(rt);
+ 
+@@ -1197,22 +1339,42 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
+         // flat shading takes the first vertex's colours
+         const Vec* provoking = tri[0].attr;
+         Vec flat_colour[4] = {provoking[kD0], provoking[kD1], provoking[kB0], provoking[kB1]};
+-        // clipped against w > near_w: a triangle leaves at most four corners
+-        Clip poly[4];
+-        int corners = 0;
+-        for (int i = 0; i < 3; i++) {
+-            const Clip &p = tri[i], &q = tri[(i + 1) % 3];
+-            bool p_in = p.h[3] > near_w, q_in = q.h[3] > near_w;
+-            if (p_in) poly[corners++] = p;
+-            if (p_in == q_in) continue;
+-            float t = (near_w - p.h[3]) / (q.h[3] - p.h[3]);
+-            Clip& m = poly[corners++];
+-            for (int j = 0; j < 4; j++) m.h[j] = p.h[j] + (q.h[j] - p.h[j]) * t;
+-            for (int a = 0; a < kAttrs; a++)
+-                for (int j = 0; j < 4; j++) m.attr[a][j] = p.attr[a][j] + (q.attr[a][j] - p.attr[a][j]) * t;
++        // Clip in homogeneous space before dividing. Clipping only W leaves
++        // camera-crossing triangles with enormous screen coordinates and
++        // unstable depth interpolation near the eye plane.
++        Clip poly[16], scratch[16];
++        std::copy(tri, tri + 3, poly);
++        int corners = 3;
++        auto distance = [&](const Clip& p, int plane) {
++            switch (plane) {
++                case 0: return p.h[3] - near_w;
++                case 1: return p.h[0];
++                case 2: return float(gw) * p.h[3] - p.h[0];
++                case 3: return p.h[1];
++                case 4: return float(gh) * p.h[3] - p.h[1];
++                case 5: return p.h[2];
++                default: return s.zscale * p.h[3] - p.h[2];
++            }
++        };
++        for (int plane = 0; plane < 7 && corners; ++plane) {
++            int next = 0;
++            for (int i = 0; i < corners; ++i) {
++                const Clip &p = poly[i], &q = poly[(i + 1) % corners];
++                float dp = distance(p, plane), dq = distance(q, plane);
++                bool p_in = dp >= 0, q_in = dq >= 0;
++                if (p_in) scratch[next++] = p;
++                if (p_in == q_in) continue;
++                float t = dp / (dp - dq);
++                Clip& m = scratch[next++];
++                for (int j = 0; j < 4; ++j) m.h[j] = p.h[j] + (q.h[j] - p.h[j]) * t;
++                for (int a = 0; a < kAttrs; ++a)
++                    for (int j = 0; j < 4; ++j) m.attr[a][j] = p.attr[a][j] + (q.attr[a][j] - p.attr[a][j]) * t;
++            }
++            corners = next;
++            std::copy(scratch, scratch + corners, poly);
+         }
+         if (corners < 3) continue;
+-        Screen sv[4];
++        Screen sv[16];
+         for (int i = 0; i < corners; i++) {
+             float iw = 1 / poly[i].h[3];
+             sv[i].x = poly[i].h[0] * iw;
+@@ -1236,12 +1398,21 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
+             float inv_area = 1 / area;
+             for (int y = y0; y <= y1; y++)
+                 for (int x = x0; x <= x1; x++) {
++                    if (s.scissor_count) {
++                        bool inside = false;
++                        for (uint32_t i = 0; i < s.scissor_count; ++i) {
++                            const uint32_t* r = &s.scissors[i * 4];
++                            inside |= x >= int(r[0]) && y >= int(r[1]) && x < int(r[2]) && y < int(r[3]);
++                        }
++                        if (inside == s.scissor_exclusive) continue;
++                    }
+                     // barycentrics at the pixel centre
+                     float cx = x + 0.5f, cy = y + 0.5f;
+                     float b0 = ((p1.x - cx) * (p2.y - cy) - (p2.x - cx) * (p1.y - cy)) * inv_area;
+                     float b1 = ((p2.x - cx) * (p0.y - cy) - (p0.x - cx) * (p2.y - cy)) * inv_area;
+                     float b2 = 1 - b0 - b1;
+                     if (b0 < 0 || b1 < 0 || b2 < 0) continue;
++                    if (g_diagnostics) ++covered;
+                     float z = b0 * p0.z + b1 * p1.z + b2 * p2.z;
+                     if (z < 0 || z > s.zscale) continue;
+                     float iw = b0 * p0.iw + b1 * p1.iw + b2 * p2.iw;
+@@ -1260,7 +1431,10 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
+                     Vec col;
+                     bool keep = mat.key.programmable ? Combiners{mat, frag}.Shade(col) : ShadeStages(mat, frag, col);
+                     if (!keep) continue;
+-                    if (atest && !Passes(afunc, uint32_t(int(std::lround(Sat(col[3]) * 255))), aref)) continue;
++                    if (atest && !Passes(afunc, uint32_t(int(std::lround(Sat(col[3]) * 255))), aref)) {
++                        if (g_diagnostics) ++alpha_rejected;
++                        continue;
++                    }
+                     uint32_t oz = 0, os = 0, zi = uint32_t(std::floor(z));
+                     if (zs.ok) zs.LoadDepth(uint32_t(x), uint32_t(y), oz, os);
+                     auto stencil_op = [&](uint32_t op) { return (os & ~swmask) | (StencilResult(op, os, sref) & swmask); };
+@@ -1269,6 +1443,7 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
+                         continue;
+                     }
+                     if (ztest && !Passes(zfunc, zi, oz)) {
++                        if (g_diagnostics) ++depth_rejected;
+                         if (stencil) zs.StoreDepth(uint32_t(x), uint32_t(y), oz, stencil_op(op_zfail));
+                         continue;
+                     }
+@@ -1305,11 +1480,41 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
+                                  shaded[1], shaded[2], shaded[3], col[0], col[1], col[2], col[3], unsigned(blend), src_factor, dst_factor, cmask);
+                         }
+                     rt.Store(uint32_t(x), uint32_t(y), col, cmask);
++                    if (g_diagnostics) ++written;
+                 }
+         }
+     }
+     if (rt.ok && cmask) Written(rt.data, rt.End());
+     if (zs.ok) Written(zs.data, zs.End());
++    if (g_diagnostics) std::fprintf(g_diagnostics, "  fragments covered %llu alpha rejected %llu depth rejected %llu written %llu\n",
++        (unsigned long long)covered, (unsigned long long)alpha_rejected, (unsigned long long)depth_rejected, (unsigned long long)written);
++}
++
++bool ReadRgba(const Surface& s, std::vector<uint8_t>& pixels, uint32_t& width, uint32_t& height) {
++    Plane p = OpenPlane(s);
++    if (!p.ok) return false;
++#ifdef NASCAR_MAC_WINDOW
++    if (macgpu::Read(s, pixels, width, height)) {
++        for (uint32_t y = 0; y < height; ++y) for (uint32_t x = 0; x < width; ++x) {
++            size_t at = (size_t(y) * width + x) * 4;
++            p.Store(x, y, V(pixels[at] / 255.f, pixels[at + 1] / 255.f, pixels[at + 2] / 255.f, pixels[at + 3] / 255.f), 15);
++        }
++        Written(p.data, p.End());
++        return true;
++    }
++#endif
++    width = p.w;
++    height = p.h;
++    pixels.resize(size_t(width) * height * 4);
++    for (uint32_t y = 0; y < height; ++y) {
++        for (uint32_t x = 0; x < width; ++x) {
++            Vec c = p.Load(x, y);
++            size_t at = (size_t(y) * width + x) * 4;
++            for (int i = 0; i < 3; ++i) pixels[at + i] = uint8_t(Sat(c[i]) * 255);
++            pixels[at + 3] = 255;
++        }
++    }
++    return true;
+ }
+ 
+ bool WriteTga(const Surface& s, const char* path) {
+diff --git a/harness/reference_renderer.h b/harness/reference_renderer.h
+index 5e0cd7d..83bc295 100644
+--- a/harness/reference_renderer.h
++++ b/harness/reference_renderer.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ #include <cstdint>
++#include <vector>
++#include <cstdio>
+ 
+ #include "gpu/state.h"
+ 
+@@ -8,10 +10,12 @@
+ namespace reference {
+ 
+ void BeginFrame();  // drops decoded textures and restarts the draw count
++void SetDiagnostics(FILE* output);
+ void Clear(const gpu::State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil);
+ void Copy(const gpu::Surface& src, const gpu::Surface& dst, uint32_t count, uint32_t rects_va, uint32_t points_va);
+ void Draw(const gpu::State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices);
+ // 24 bit TGA of a surface's colour
+ bool WriteTga(const gpu::Surface& s, const char* path);
++bool ReadRgba(const gpu::Surface& s, std::vector<uint8_t>& pixels, uint32_t& width, uint32_t& height);
+ 
+ }  // namespace reference
+diff --git a/runtime/core/input.h b/runtime/core/input.h
+index 2255f8d..ffb2e0e 100644
+--- a/runtime/core/input.h
++++ b/runtime/core/input.h
+@@ -9,6 +9,7 @@ struct Pad {
+     uint16_t buttons = 0;  // dpad up/down/left/right, start, back, left thumb, right thumb
+     uint8_t analog[8] = {};  // A B X Y black white left trigger right trigger
+     int16_t lx = 0, ly = 0, rx = 0, ry = 0;
++    bool operator==(const Pad&) const = default;
+ };
+ 
+ void Init();  // window thread, before boot; the game code window starts it earlier
+diff --git a/runtime/cpu/dispatch.cpp b/runtime/cpu/dispatch.cpp
+index c810896..7037db4 100644
+--- a/runtime/cpu/dispatch.cpp
++++ b/runtime/cpu/dispatch.cpp
+@@ -23,7 +23,7 @@
+ 
+ #ifdef _WIN32
+ #include <intrin.h>
+-#else
++#elif defined(__x86_64__) || defined(__i386__)
+ #include <x86intrin.h>
+ #endif
+ 
+diff --git a/runtime/gpu/render_thread.cpp b/runtime/gpu/render_thread.cpp
+index 85adbb4..3b2f26f 100644
+--- a/runtime/gpu/render_thread.cpp
++++ b/runtime/gpu/render_thread.cpp
+@@ -9,7 +9,9 @@
+ #define NOMINMAX
+ #endif
+ #include <windows.h>
++#if defined(__x86_64__) || defined(__i386__)
+ #include <smmintrin.h>
++#endif
+ 
+ #include <algorithm>
+ #include <bit>
+@@ -84,6 +86,7 @@ std::vector<Range> StateRanges() {
+ 
+ // equal bytes, 16 at a time: most of the state is compared on every draw
+ bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
++#if defined(__x86_64__) || defined(__i386__)
+     size_t i = 0;
+     __m128i diff = _mm_setzero_si128();
+     for (; i + 16 <= n; i += 16)
+@@ -91,6 +94,9 @@ bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
+                                                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i))));
+     if (!_mm_testz_si128(diff, diff)) return false;
+     return i == n || !std::memcmp(a + i, b + i, n - i);
++#else
++    return !std::memcmp(a, b, n);
++#endif
+ }
+ 
+ using Clock = std::chrono::steady_clock;
+diff --git a/runtime/gpu/shaders.cpp b/runtime/gpu/shaders.cpp
+index 6d263d6..19a1e40 100644
+--- a/runtime/gpu/shaders.cpp
++++ b/runtime/gpu/shaders.cpp
+@@ -431,7 +431,8 @@ std::string TexFetch(const PixelKey& k, int i) {
+     std::string s;
+     switch (mode) {
+         // PS_TEXTUREMODES: 1 project2d, 2 project3d, 3 cubemap, 4 passthru, 5 clipplane, 6 and 7 bumpenvmap, 9 dot_st, 0xA dot_zw, 0xD dot_str_3d, 0xE dot_str_cube, 0xF dpndnt_ar, 0x10 dpndnt_gb, 0x11 dotproduct
+-        case 0: return put("float4(0,0,0,1)");
++        // NV_texture_shader NONE produces zero in every channel.
++        case 0: return put("float4(0,0,0,0)");
+         case 1: return t.shadow ? depth("0") : put(sample2(F("%s.xy / %s.w", q, q)));
+         case 2: return t.shadow ? depth(F("%s.z / %s.w", q, q)) : put(sample3(F("%s.xyz / %s.w", q, q)));
+         case 3: return put(sample3(tc + ".xyz"));
+diff --git a/runtime/gpu/state.h b/runtime/gpu/state.h
+index 2a57947..d271928 100644
+--- a/runtime/gpu/state.h
++++ b/runtime/gpu/state.h
+@@ -177,6 +177,7 @@ struct State {
+     Viewport viewport;
+     Surface rt, zs;
+     uint32_t scissor_count = 0;
++    bool scissor_exclusive = false;
+     std::array<uint32_t, 4 * 8> scissors{};
+     // fixed function
+     std::array<std::array<float, 16>, 512> transforms{};  // by D3DTRANSFORMSTATETYPE
+diff --git a/runtime/kernel/memory.cpp b/runtime/kernel/memory.cpp
+index be024fa..01add5e 100644
+--- a/runtime/kernel/memory.cpp
++++ b/runtime/kernel/memory.cpp
+@@ -13,6 +13,9 @@
+ #include <windows.h>
+ #else
+ #include <sys/mman.h>
++#include <unistd.h>
++#include <cstdlib>
++#include <cstdio>
+ #endif
+ 
+ namespace mem {
+@@ -57,11 +60,19 @@ bool Init() {
+ #else
+     void* p = mmap(reinterpret_cast<void*>(0x100000000ull), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+     g_base = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
++#ifdef __APPLE__
++    // An unlinked temporary file backs both aliases of Xbox physical RAM.
++    char path[] = "/tmp/nascar06-ram-XXXXXX";
++    int fd = g_base ? mkstemp(path) : -1;
++    if (fd >= 0) unlink(path);
++#else
+     int fd = g_base ? memfd_create("ram", 0) : -1;
++#endif
+     if (fd < 0 || ftruncate(fd, kPhysicalSize) ||
+         mmap(g_base + kContiguousBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+         mmap(g_base + kWriteCombineBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+         g_base = nullptr;
++    if (fd >= 0) close(fd);
+ #endif
+     if (!g_base) {
+         LOGE("memory: could not reserve the 4 GB guest space");
+@@ -85,7 +96,11 @@ bool Commit(uint32_t va, uint32_t size) {
+         return false;
+     }
+ #else
+-    if (mprotect(g_base + first, size_t(end - first), PROT_READ | PROT_WRITE)) {
++    // Apple Silicon uses 16 KB host pages; guest accounting remains 4 KB.
++    const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE));
++    const uint64_t host_first = first & ~(page - 1);
++    const uint64_t host_end = (end + page - 1) & ~(page - 1);
++    if (mprotect(g_base + host_first, size_t(host_end - host_first), PROT_READ | PROT_WRITE)) {
+         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
+         return false;
+     }
+@@ -101,6 +116,21 @@ void Decommit(uint32_t va, uint32_t size) {
+     std::lock_guard<std::recursive_mutex> lock(g_lock);
+ #ifdef _WIN32
+     VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
++#elif defined(__APPLE__)
++    // A host page can contain other live guest pages. Clear the freed bytes,
++    // update guest accounting and protect only completely unused host pages.
++    for (uint64_t p = first; p < end; p += kPage)
++        if (g_committed[size_t(p >> 12)]) std::memset(g_base + p, 0, kPage);
++    for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
++    const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE));
++    for (uint64_t p = first & ~(page - 1); p < end; p += page) {
++        bool live = false;
++        for (uint64_t q = p; q < p + page; q += kPage) live |= g_committed[size_t(q >> 12)] != 0;
++        if (!live) {
++            madvise(g_base + p, size_t(page), MADV_DONTNEED);
++            mprotect(g_base + p, size_t(page), PROT_NONE);
++        }
++    }
+ #else
+     madvise(g_base + first, size_t(end - first), MADV_DONTNEED);
+     mprotect(g_base + first, size_t(end - first), PROT_NONE);
+diff --git a/runtime/kernel/objects.cpp b/runtime/kernel/objects.cpp
+index 4974985..27d733d 100644
+--- a/runtime/kernel/objects.cpp
++++ b/runtime/kernel/objects.cpp
+@@ -230,6 +230,15 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
+     std::unique_lock<std::mutex> lock(g_dispatch);
+     Queued queued{objs};
+     for (;;) {
++        // A suspended thread cannot acquire an event/semaphore token. In
++        // particular, consuming a critical-section event and only then stopping
++        // strands the mutex until the suspended loader thread is resumed.
++        if (self && self->suspend.load() > 0) {
++            lock.unlock();
++            SuspendPoint();
++            lock.lock();
++            continue;
++        }
+         if (wait_all) {
+             bool all = std::all_of(objs.begin(), objs.end(), [&](const ObjectRef& o) { return o && Satisfied(*o, me); });
+             if (all) {
+diff --git a/runtime/kernel/threads.cpp b/runtime/kernel/threads.cpp
+index a8acfd6..df62dab 100644
+--- a/runtime/kernel/threads.cpp
++++ b/runtime/kernel/threads.cpp
+@@ -90,6 +90,8 @@ void NameHostThread(const char* name) {
+     using Fn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+     static Fn set = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
+     if (set) set(GetCurrentThread(), w);
++#elif defined(__APPLE__)
++    pthread_setname_np(name);
+ #else
+     pthread_setname_np(pthread_self(), name);
+ #endif
+@@ -216,12 +218,14 @@ void ExitThread(uint32_t code) {
+ 
+ void Resume(Thread& t) {
+     std::lock_guard<std::mutex> lock(t.apc_lock);
++    if (t.suspend > 0) LOGI("thread %X resume count %d from %X", t.id, t.suspend.load(), Current() ? Current()->id : 0);
+     if (t.suspend > 0) t.suspend--;
+     t.resume_cv.notify_all();
+ }
+ 
+ uint32_t Suspend(Thread& t) {
+     uint32_t prev = uint32_t(t.suspend++);
++    LOGI("thread %X suspend count %u from %X", t.id, prev, Current() ? Current()->id : 0);
+     if (&t == Current()) SuspendPoint();
+     return prev;
+ }
+diff --git a/runtime/kernel/xboxkrnl.cpp b/runtime/kernel/xboxkrnl.cpp
+index bec6e36..b0d4b18 100644
+--- a/runtime/kernel/xboxkrnl.cpp
++++ b/runtime/kernel/xboxkrnl.cpp
+@@ -986,8 +986,8 @@ KERNEL_EXPORT(269, RtlCompareMemoryUlong, 3) {
+     return n;
+ }
+ 
+-KERNEL_EXPORT(301, RtlNtStatusToDosError, 1) {
+-    switch (a[0]) {
++static uint32_t NtStatusToDosError(uint32_t status) {
++    switch (status) {
+         case kSuccess: return 0;
+         case kPending: return 997;
+         case kTimeout: return 1460;
+@@ -1010,9 +1010,19 @@ KERNEL_EXPORT(301, RtlNtStatusToDosError, 1) {
+         case kNotADirectory: return 267;
+         case 0xC000007F: return 112;  // disk full
+         case kDeviceNotConnected: return 1167;
+-        default: return (a[0] & 0xC0000000) ? 317 : 0;
++        default: return (status & 0xC0000000) ? 317 : 0;
+     }
+ }
++KERNEL_EXPORT(301, RtlNtStatusToDosError, 1) { return NtStatusToDosError(a[0]); }
++
++// The I/O APC context is a Win32-style completion function. Convert the IOSB
++// to (DOS error, transferred bytes, OVERLAPPED*) before entering guest code.
++KERNEL_EXPORT(232, NtUserIoApcDispatcher, 3) {
++    const uint32_t status = R32(a[1]);
++    const bool success = int32_t(status) >= 0;
++    CallGuest(ctx, a[0], {success ? 0u : NtStatusToDosError(status), success ? R32(a[1] + 4) : 0u, a[1]});
++    return 0;
++}
+ 
+ // exceptions, debug, shutdown
+ 
+diff --git a/runtime/xdk/d3d8.cpp b/runtime/xdk/d3d8.cpp
+index 975e977..6c65c17 100644
+--- a/runtime/xdk/d3d8.cpp
++++ b/runtime/xdk/d3d8.cpp
+@@ -208,6 +208,15 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
+ }
+ 
+ void SyncDeferred() {
++    // SetIndices can also remain in the image; track its device state so base
++    // vertex offsets are applied to the same index buffer as on the console.
++    g_state.index_buffer = Dev(kDevIndexBuffer);
++    g_state.index_data = g_state.index_buffer ? R32(g_state.index_buffer + 4) : 0;
++    g_state.base_vertex = Dev(kDevBaseVertex);
++    // Some titles retain the original SetPalette routine. Its device fields
++    // still carry the stage palettes even when the host hook was not matched.
++    if (kDevPalettes != xdk::kUnknown)
++        for (uint32_t stage = 0; stage < 4; ++stage) g_state.palettes[stage] = Dev(kDevPalettes + stage * 4);
+     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
+     for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) g_state.rs[i] = R32(kRenderState + i * 4);
+     for (int s = 0; s < 4; s++)
+@@ -650,7 +659,7 @@ HLE_STDCALL(D3DDevice_Clear, 6) {
+ // (pp): the frame buffers pp asks for, the targets on them and cleared, as the library's Reset leaves the device.
+ // The device's references move back to the frame buffers first, so kept ones hold theirs as CreateDevice made them.
+ HLE_STDCALL(D3DDevice_Reset, 1) {
+-    constexpr uint32_t kClearTargetAndZ = 3;
++    constexpr uint32_t kClearTargetAndZ = gpu::kClearTarget | gpu::kClearZ;
+     std::lock_guard<std::recursive_mutex> lock(g_lock);
+     ApplyRenderTarget(ctx, g_buffers[1], g_depth);
+     SetFrameBuffers("Reset", a[0]);
+@@ -676,6 +685,8 @@ HLE_STDCALL(D3DDevice_SetViewport, 1) {
+ HLE_STDCALL(D3DDevice_SetScissors, 3) {
+     std::lock_guard<std::recursive_mutex> lock(g_lock);
+     g_state.scissor_count = std::min<uint32_t>(a[0], 8);
++    g_state.scissor_exclusive = a[1] != 0;
++    if (g_state.scissor_exclusive) LOG_FIRST(8, "d3d: exclusive scissors, %u rectangles", g_state.scissor_count);
+     for (uint32_t i = 0; i < g_state.scissor_count * 4; i++) g_state.scissors[i] = R32(a[2] + i * 4);
+     return 0;
+ }
+diff --git a/runtime/xdk/xapi.cpp b/runtime/xdk/xapi.cpp
+index 6028870..e00b830 100644
+--- a/runtime/xdk/xapi.cpp
++++ b/runtime/xdk/xapi.cpp
+@@ -100,7 +100,8 @@ HLE_STDCALL(XInputGetState, 2) {
+     if (!p.connected) return 1167;  // ERROR_DEVICE_NOT_CONNECTED
+     std::lock_guard<std::mutex> lock(g_ports_lock);
+     Handle& h = g_handles[a[0]];
+-    if (std::memcmp(&p, &h.last, sizeof(p))) h.packet++;
++    // Padding bytes are not part of the controller report.
++    if (!(p == h.last)) h.packet++;
+     h.last = p;
+     uint32_t s = a[1];
+     W32(s, h.packet);  // XINPUT_STATE: packet, buttons, 8 analog buttons, thumbs

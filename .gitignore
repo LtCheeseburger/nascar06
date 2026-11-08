@@ -1,0 +1,33 @@
+# Local game inputs and generated/recompiled game code.
+/game/
+/generated/
+
+# Build products, caches, saves and diagnostic captures.
+/build/
+/out/
+/metal-cache/
+/hdd/
+/logs/
+/cap/
+/snap
+/dump
+/cmd
+*.dSYM/
+*.log
+*.tga
+.DS_Store
+
+# Keep written status reports, not captured game media or raw memory/code dumps.
+/reports/*
+!/reports/STATUS.md
+!/reports/GRAPHICS_VALIDATION.md
+
+# Local credentials, editor and agent configuration.
+.env
+.env.*
+!.env.example
+/.aws/
+/.codex/
+/.agents/
+.vscode/
+.idea/
